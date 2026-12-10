@@ -1,7 +1,7 @@
 import { AwsClient } from "aws4fetch";
 import { definePreset, type PresetOptions, type ServiceDefinition } from "../config";
 import type { CheckOutcome, Instance, ProbeHelpers } from "../types";
-import { bearer, summarize } from "./providers/shared";
+import { bearer, quota, summarize } from "./providers/shared";
 
 type AwsSecrets = { accessKeyId: string | undefined; secretAccessKey: string | undefined };
 
@@ -100,6 +100,116 @@ const s3Bucket = definePreset<S3BucketOptions>()({
   },
 });
 
+export type AwsSmsOptions = PresetOptions & {
+  /** Region SNS sends SMS from (default "us-east-1") */
+  region?: string;
+  secrets: AwsSecrets;
+  track?: {
+    /**
+     * This month's SMS spend against the account's monthly spend limit, as a usage bar; degraded
+     * from `warnAbovePct` (default 80). Needs `sns:GetSMSAttributes` and
+     * `cloudwatch:GetMetricStatistics`; left out when the key may not read them. Default true.
+     */
+    spend?: { warnAbovePct?: number } | boolean;
+  };
+};
+
+/** The text of the first `<tag>` element of an AWS query-API (XML) answer */
+const xmlValue = (xml: string, tag: string) => new RegExp(`<${tag}>([^<]*)</${tag}>`).exec(xml)?.[1];
+
+const startOfMonth = (now: number) => {
+  const date = new Date(now);
+  return Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1);
+};
+
+/**
+ * SMS through Amazon SNS. Sends nothing: asks SNS whether the account is still in the SMS
+ * sandbox, where it only texts phone numbers verified in the console, then (`track.spend`) reads
+ * this month's spend and the spend limit, past which SNS stops sending.
+ * - up: the credentials work and the account is out of the sandbox
+ * - degraded: in the sandbox, or spend near the monthly limit
+ * - down: the credentials are rejected or SNS errors
+ *
+ * Reports a `usage` bar: USD spent on SMS this month against the monthly spend limit.
+ */
+const sms = definePreset<AwsSmsOptions>()({
+  kind: "aws.sms",
+  requiredSecrets: ["accessKeyId", "secretAccessKey"],
+  derive: (options) => ({
+    name: "SMS (Amazon SNS)",
+    identity: `aws.sms:${options.region ?? "us-east-1"}`,
+    description: "SNS SMS sandbox status and monthly spend",
+  }),
+  check: async ({ options, secrets, http, now }): Promise<CheckOutcome> => {
+    const region = options.region ?? "us-east-1";
+    const query = (service: string, host: string, params: Record<string, string>) =>
+      signedCall({
+        http,
+        secrets,
+        service,
+        region,
+        url: `https://${host}.${region}.amazonaws.com/`,
+        init: {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams(params).toString(),
+        },
+      });
+    const spendOption = options.track?.spend ?? true;
+    const sandbox = query("sns", "sns", { Action: "GetSMSSandboxAccountStatus", Version: "2010-03-31" });
+    const spend = spendOption
+      ? Promise.all([
+          query("sns", "sns", {
+            Action: "GetSMSAttributes",
+            Version: "2010-03-31",
+            "attributes.member.1": "MonthlySpendLimit",
+          }),
+          query("monitoring", "monitoring", {
+            Action: "GetMetricStatistics",
+            Version: "2010-08-01",
+            Namespace: "AWS/SNS",
+            MetricName: "SMSMonthToDateSpentUSD",
+            StartTime: new Date(Math.max(startOfMonth(now), now - 2 * 86_400_000)).toISOString(),
+            EndTime: new Date(now).toISOString(),
+            Period: "86400",
+            "Statistics.member.1": "Maximum",
+          }),
+        ])
+      : Promise.resolve(undefined);
+    const [status, spent] = await Promise.all([sandbox, spend]);
+    if (!status.ok) return status.outcome;
+    const inSandbox = xmlValue(status.text, "IsInSandbox");
+    const outcome: CheckOutcome =
+      inSandbox === "true"
+        ? { ...status.outcome, status: "degraded", error: "In the SMS sandbox: SNS only texts verified numbers" }
+        : inSandbox === "false"
+          ? status.outcome
+          : { ...status.outcome, status: "degraded", error: "Not an SNS answer" };
+    if (!spent) return outcome;
+    const [attributes, metric] = spent;
+    // The limit is in the <value> next to the MonthlySpendLimit <key>; the spend is the latest datapoint
+    const limit = Number(/<key>MonthlySpendLimit<\/key>\s*<value>([^<]*)<\/value>/.exec(attributes.text)?.[1]);
+    const points = [...metric.text.matchAll(/<Maximum>([^<]*)<\/Maximum>/g)].map((m) => Number(m[1]));
+    if (!attributes.ok || !metric.ok || !(limit > 0)) return outcome;
+    const used = Math.max(0, ...points.filter((p) => Number.isFinite(p)));
+    const end = new Date(now);
+    const bar = quota({
+      label: "SMS spend this month",
+      used: Math.round(used * 100) / 100,
+      limit,
+      unit: "USD",
+      resetsAt: Date.UTC(end.getUTCFullYear(), end.getUTCMonth() + 1, 1),
+      warnAbovePct: typeof spendOption === "object" ? (spendOption.warnAbovePct ?? 80) : 80,
+      warning: "SMS spend near the monthly limit: SNS stops sending past it",
+    });
+    return {
+      ...outcome,
+      usage: bar.usage,
+      ...(outcome.status === "up" && bar.status === "degraded" ? { status: "degraded", error: bar.error } : {}),
+    };
+  },
+});
+
 export type BedrockOptions = PresetOptions & {
   /** AWS region of the Bedrock runtime, e.g. "eu-west-1" */
   region: string | undefined;
@@ -188,4 +298,4 @@ function bedrock(options: BedrockOptions): ServiceDefinition {
 }
 
 /** Presets for AWS and S3-compatible storage */
-export const aws = { credentials, s3Bucket, bedrock };
+export const aws = { credentials, s3Bucket, sms, bedrock };

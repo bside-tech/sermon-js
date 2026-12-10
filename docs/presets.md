@@ -1,13 +1,33 @@
 # Presets
 
+## Services covered
+
+- **Any HTTP endpoint:** `generic.http`
+- **Platforms and hosting:** Fly.io (`fly.app`), Google Compute Engine (`gcp.instance`), Neon (`neon.project`), Vercel AI Gateway and Vercel Blob (`vercel.aiGateway`, `vercel.blob`)
+- **AWS and S3-compatible storage:** AWS credentials (`aws.credentials`), S3, Tigris, Cloudflare R2 and MinIO buckets (`aws.s3Bucket`), SMS through Amazon SNS (`aws.sms`), Amazon Bedrock (`aws.bedrock`)
+- **Databases:** PostgreSQL (`postgres.ping`), Redis (`redis.ping`), MongoDB (`mongodb.ping`), Upstash Redis and Vercel KV (`upstashRedis`)
+- **AI and speech:** Anthropic, OpenAI, Google Gemini, Deepgram, Gladia, Speechmatics, ElevenLabs, CAMB.AI (`anthropic`, `openai`, `gemini`, `deepgram`, `gladia`, `speechmatics`, `elevenlabs`, `cambai`)
+- **Translation:** DeepL, Azure Translator, Google Translate (`deepl`, `azureTranslator`, `googleTranslate`)
+- **Video:** Mux, Cloudflare Stream (`mux`, `cloudflareStream`)
+- **Email:** SendGrid, Resend, MailerSend (`sendgrid`, `resend`, `mailersend`)
+- **Identity and checks:** Firebase Auth (`firebaseAuth`), Persona (`persona`), Check Share Code (`checkShareCode`)
+- **Payments and invoicing:** Stripe (`stripe`), Revolut Merchant (`revolut`), Oblio (`oblio`)
+- **Search and data:** Meilisearch, Tavily, Exa, Nimble, Emelia (`meilisearch`, `tavily`, `exa`, `nimble`, `emelia`)
+- **Scheduling and meetings:** Cal.com (`calCom`), Attendee (`attendee`)
+- **Maps:** Google Maps Platform, Places API (`googleMaps`)
+- **Realtime:** Pusher (`pusher`), Thunderclap (`thunderclap`)
+- **Developer tools and logs:** GitHub (`github`), Axiom (`axiom`)
+- **Provider status pages:** any Atlassian Statuspage (`statuspage`), whole page or chosen components
+
 A preset is a typed function that turns a few options into a service. Every preset takes the
 same five concerns: `name`, its own fields, `secrets`, `track`, `critical` (plus `description`,
-`slowMs`, `timeoutMs`).
+`slowMs`, `timeoutMs`, and `identity`, which tells apart two services a preset would identify the
+same way, such as two Stripe accounts: `stripe({ name: "Stripe UK", identity: "stripe:uk", … })`).
 
 They all come from one place:
 
 ```ts
-import { aws, deepgram, fly, gcp, generic, mongodb, neon, openai, statuspage } from "sermon-js/presets";
+import { aws, deepgram, fly, gcp, generic, mongodb, neon, openai, sendgrid, statuspage } from "sermon-js/presets";
 ```
 
 Presets only use `fetch` and Web Crypto, and the database presets take a client you provide,
@@ -76,6 +96,7 @@ Reports `metrics.vm` and `metrics.zone`.
 |---|---|---|
 | `aws.credentials({ name, secrets: { accessKeyId, secretAccessKey } })` | STS `GetCallerIdentity` | Proves the credentials work, not that a given AWS service is healthy. For services with no cheap probe. |
 | `aws.s3Bucket({ bucket, endpoint?, region?, secrets })` | `HeadBucket` | Works with AWS S3, Tigris, Cloudflare R2, MinIO. down when missing or denied. |
+| `aws.sms({ region?, secrets, track?: { spend } })` | SNS `GetSMSSandboxAccountStatus`, then `GetSMSAttributes` and CloudWatch `SMSMonthToDateSpentUSD` | Sends nothing. degraded while the account is in the SMS sandbox (SNS only texts verified numbers) or when spend reaches `spend.warnAbovePct` (80) of the monthly spend limit. `usage`: USD this month. The spend is left out when the key may not read it (needs `sns:GetSMSAttributes`, `cloudwatch:GetMetricStatistics`). |
 | `aws.bedrock({ region, models, secrets: { bearerToken } \| { accessKeyId, secretAccessKey } })` | `InvokeModel` with one token, per model | One `instances` row per model you list (model or inference-profile IDs). degraded when some fail or one is throttled, down when all fail. Uses a Bedrock API key when given, otherwise SigV4. |
 
 ## Neon
@@ -138,6 +159,14 @@ down when it is rejected.
 | `pusher({ appId, cluster?, secrets: { key, secret }, track?: { connections } })` | Channel list, then each channel's `subscription_count` | See below |
 | `thunderclap({ url?, key?, secrets?: { orgApiKey }, track?: { usage } })` | `/health`, a client connection, and the Usage API's monthly summary, in parallel | See below |
 | `statuspage({ url, name? })` | `/api/v2/status.json` | Any Atlassian Statuspage (Fly.io, Vercel, Cloudflare, GitHub…): none → up, minor → degraded, major/critical → down |
+| `sendgrid({ secrets: { apiKey }, region? })` | `/v3/scopes` | degraded when the key lacks `mail.send`. `region: "eu"` for EU data residency |
+| `persona({ secrets: { apiKey } })` | The key's permissions | Reads no inquiry. `metrics.environment`: sandbox or production |
+| `checkShareCode({ secrets: { apiKey }, track?: { usage } })` | Account and this month's usage, in parallel | Runs no check. `metrics.mode` (live/sandbox); `usage`: billable checks against the included ones, degraded at `usage.warnAbovePct` (90) |
+| `firebaseAuth({ secrets: { apiKey } })` | Identity Toolkit `accounts:createAuthUri` for an unused address | The project's public web API key, not a service account. Creates nothing |
+| `calCom({ secrets: { apiKey } })` | API v2 `/me` | Reads no booking |
+| `googleMaps({ secrets: { apiKey } })` | Places details without a place | Google checks the key and that the Places API is enabled, then refuses the request as incomplete: nothing is looked up or billed. degraded over the query limit |
+| `oblio({ cif?, secrets: { email, apiSecret } })` | Access token, then the account's companies | Issues nothing. `metrics.companies`; degraded when the account can't invoice for `cif` |
+| `statuspage({ url, components })` | `/api/v2/components.json` | Only the components you name, one `instances` row each: operational → up, degraded performance, partial outage or maintenance → degraded, major outage → down, a component no longer listed → degraded. For pages that cover far more than you use (Twilio's for SendGrid) |
 
 ### Stripe
 

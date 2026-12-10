@@ -1,6 +1,6 @@
 import { definePreset, type PresetOptions } from "../../config";
-import type { CheckOutcome } from "../../types";
-import { bearer, call, quota } from "./shared";
+import type { CheckOutcome, Instance, OutcomeStatus } from "../../types";
+import { bearer, call, quota, summarize } from "./shared";
 
 export type MailerSendOptions = PresetOptions & {
   secrets: { apiKey: string | undefined };
@@ -188,6 +188,22 @@ export const upstashRedis = definePreset<UpstashRedisOptions>()({
 export type StatuspageOptions = PresetOptions & {
   /** The status page, e.g. "https://status.flyio.net" */
   url: string;
+  /**
+   * Follow only these components, by their name on the page (e.g. Twilio's page with
+   * `["MAIL SENDING US", "MAIL SENDING EU"]` for SendGrid): for providers whose page covers far
+   * more than you use. Default: the page's overall status.
+   */
+  components?: string[];
+};
+
+type StatuspageComponent = { name?: string; status?: string };
+
+const COMPONENT_STATUS: Record<string, OutcomeStatus> = {
+  operational: "up",
+  degraded_performance: "degraded",
+  partial_outage: "degraded",
+  under_maintenance: "degraded",
+  major_outage: "down",
 };
 
 /**
@@ -198,6 +214,10 @@ export type StatuspageOptions = PresetOptions & {
  * - down: a major or critical incident
  *
  * The provider's own description becomes the error text.
+ *
+ * With `components`, reads `/api/v2/components.json` instead and reports one `instances` row per
+ * component: operational → up, degraded performance, partial outage or maintenance → degraded,
+ * major outage → down, and a component the page no longer lists → degraded.
  */
 export const statuspage = definePreset<StatuspageOptions>()({
   kind: "statuspage",
@@ -215,14 +235,31 @@ export const statuspage = definePreset<StatuspageOptions>()({
       description: "Status reported by the provider's public status page",
     };
   },
-  check: ({ options, http }) =>
-    call(http, `${options.url.replace(/\/+$/, "")}/api/v2/status.json`, undefined, (res) => {
+  check: ({ options, http }) => {
+    const base = options.url.replace(/\/+$/, "");
+    if (options.components?.length) {
+      const wanted = options.components;
+      return call(http, `${base}/api/v2/components.json`, undefined, (res) => {
+        const listed = (res.json as { components?: StatuspageComponent[] })?.components;
+        if (!Array.isArray(listed)) return { status: "degraded", error: "Not a Statuspage answer" };
+        const instances: Instance[] = wanted.map((name) => {
+          const component = listed.find((c) => c.name?.trim().toLowerCase() === name.trim().toLowerCase());
+          if (!component) return { key: name, status: "degraded", error: "No longer listed on the status page" };
+          const status = COMPONENT_STATUS[component.status ?? ""] ?? "degraded";
+          return { key: name, state: component.status, status };
+        });
+        const { status, error } = summarize(instances, "component");
+        return { status, error, instances, instanceLabels: { key: "Component", detail: "State" } };
+      });
+    }
+    return call(http, `${base}/api/v2/status.json`, undefined, (res) => {
       const { indicator, description } =
         (res.json as { status?: { indicator?: string; description?: string } })?.status ?? {};
       if (!indicator) return { status: "degraded", error: "Not a Statuspage answer" };
       const status = indicator === "none" ? "up" : indicator === "minor" ? "degraded" : "down";
       return { status, error: status === "up" ? undefined : description };
-    }),
+    });
+  },
 });
 
 export type ResendOptions = PresetOptions & {

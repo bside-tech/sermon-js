@@ -34,3 +34,9 @@ export type { StripeOptions } from "./stripe";
 
 export { emelia, exa, nimble, tavily } from "./search";
 export type { EmeliaOptions, TavilyOptions } from "./search";
+
+export { calCom, googleMaps, oblio, sendgrid } from "./business";
+export type { CalComOptions, GoogleMapsOptions, OblioOptions, SendGridOptions } from "./business";
+
+export { checkShareCode, firebaseAuth, persona } from "./identity";
+export type { CheckShareCodeOptions, FirebaseAuthOptions, PersonaOptions } from "./identity";
