@@ -125,6 +125,11 @@ export type CommonOptions = {
   slowMs?: number;
   /** Hard cap for one check (default 10000) */
   timeoutMs?: number;
+  /**
+   * Natural identity, which keeps history across renames and moves. Presets derive one; set it
+   * to tell apart two services the preset would identify the same way (two Stripe accounts).
+   */
+  identity?: string;
 };
 
 /** Per-service statistics computed from history */

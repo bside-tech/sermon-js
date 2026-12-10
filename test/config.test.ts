@@ -145,6 +145,16 @@ describe("resolveTree", () => {
     expect(warnings[0]).toContain('"api-2"');
   });
 
+  it("takes an identity from the options, for two services a preset would identify the same way", () => {
+    const { services, warnings } = resolveTree([
+      flyApp({ app: "same", identity: "fly.app:same:uk", secrets: { token: "t" } }),
+      flyApp({ app: "same", identity: "fly.app:same:ro", secrets: { token: "t" } }),
+      custom({ name: "Moved", identity: "checks:moved", check: () => true }),
+    ]);
+    expect([...services.keys()]).toEqual(["fly.app:same:uk", "fly.app:same:ro", "checks:moved"]);
+    expect(warnings).toHaveLength(0);
+  });
+
   it("gives groups with the same title distinct keys", () => {
     const { tree: nodes } = resolveTree([group({ title: "A", services: [] }), group({ title: "A", services: [] })]);
     expect(nodes.map((node) => node.key)).toEqual(["a", "a-2"]);
