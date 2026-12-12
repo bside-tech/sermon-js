@@ -1,5 +1,6 @@
 import { definePreset, type PresetOptions } from "../../config";
 import type { CheckOutcome, CheckReturn, Metrics, Usage } from "../../types";
+import { normalizeReturn } from "../../probe";
 import { bearer, call } from "./shared";
 
 export type ThunderclapOptions = PresetOptions & {
@@ -121,10 +122,15 @@ function usageOutcome(summary: Summary, warnAbovePct: number): CheckReturn {
  * with `secrets.orgApiKey`, reads the Usage API's monthly summary. All in parallel.
  * - up: `/health` answers `{"status":"ok"}`, the client connection is accepted, and usage is
  *   under the threshold
- * - degraded: `/health` answers something else (it isn't documented, so it may change), usage
- *   reaches `warnAbovePct` of the plan, or the Usage API rate-limits the key
- * - down: the server is unreachable or errors, the client connection is refused (unknown or
- *   disabled key, over the connection limit) or doesn't complete, or the Usage API rejects the key
+ * - degraded: `/health` answers something else (it isn't documented, so it may change), or usage
+ *   reaches `warnAbovePct` of the plan
+ * - down: the server is unreachable or errors, or the client connection is refused (unknown or
+ *   disabled key, over the connection limit) or doesn't complete
+ *
+ * The status and the latency are the realtime server's alone (`/health` and the client
+ * connection). The Usage API belongs to the dashboard: its response time is reported as
+ * `metrics.usageApiMs`, and when it fails, times out or rejects the key, the reason is reported
+ * as `metrics.usageApi` and the usage figures are left out. Neither changes the status.
  *
  * The client connection is closed as soon as it is accepted, and counts toward your connections
  * for that moment. Runtimes without a global `WebSocket` (Node 20) skip it, as degraded.
@@ -161,16 +167,28 @@ export const thunderclap = definePreset<ThunderclapOptions>()({
     );
     const probes = [health];
     if (options.key) probes.push(measure(() => connect(base, options.key as string, signal)));
+    const realtime = probes.length === 1 ? health : Promise.all(probes).then(combine);
 
     const tracked = options.track?.usage;
-    if (secrets.orgApiKey && tracked !== false) {
-      const apiUrl = (options.apiUrl || DEFAULT_API_URL).replace(/\/+$/, "");
-      probes.push(
-        call(http, `${apiUrl}/api/v1/usage/summary`, { headers: bearer(secrets.orgApiKey) }, (res) =>
-          usageOutcome(res.json as Summary, tracked?.warnAbovePct ?? 90)
-        )
-      );
+    if (!secrets.orgApiKey || tracked === false) return realtime;
+
+    // The Usage API is the dashboard's, not the realtime server's: how fast it answers, or whether
+    // it answers at all, is recorded as metrics and never changes the status or the latency
+    const apiUrl = (options.apiUrl || DEFAULT_API_URL).replace(/\/+$/, "");
+    const [outcome, usage] = await Promise.all([
+      realtime,
+      http(`${apiUrl}/api/v1/usage/summary`, { headers: bearer(secrets.orgApiKey) }),
+    ]);
+    if (!usage.ok) {
+      return { ...outcome, metrics: { ...outcome.metrics, usageApi: usage.outcome.error ?? "Unavailable" } };
     }
-    return probes.length === 1 ? health : combine(await Promise.all(probes));
+    const plan = normalizeReturn(usageOutcome(usage.json as Summary, tracked?.warnAbovePct ?? 90));
+    const nearLimit = outcome.status === "up" && plan.status === "degraded";
+    return {
+      ...outcome,
+      ...(nearLimit ? { status: "degraded", error: plan.error } : {}),
+      metrics: { ...outcome.metrics, ...plan.metrics, usageApiMs: usage.latencyMs },
+      usage: plan.usage,
+    };
   },
 });

@@ -82,11 +82,43 @@ describe("thunderclap", () => {
     expect(result.usage).toBeUndefined();
   });
 
-  it("is down when the key is rejected, and can skip usage", async () => {
+  it("stays up when the Usage API fails, and records why", async () => {
     const rejected = await runCheck(thunderclap({ secrets: { orgApiKey: "bad" } }), {
       fetch: mockFetch([healthy, { url: "/usage/summary", status: 401, body: { error: "Invalid API key" } }]),
     });
-    expect(rejected.status).toBe("down");
+    expect(rejected).toMatchObject({ status: "up", metrics: { usageApi: "HTTP 401: credentials rejected" } });
+    expect(rejected.error).toBeUndefined();
+    expect(rejected.usage).toBeUndefined();
+
+    const limited = await runCheck(thunderclap({ secrets: { orgApiKey: "k" } }), {
+      fetch: mockFetch([healthy, { url: "/usage/summary", status: 429 }]),
+    });
+    expect(limited).toMatchObject({ status: "up", metrics: { usageApi: "HTTP 429" } });
+
+    const unreachable = await runCheck(thunderclap({ secrets: { orgApiKey: "k" } }), {
+      fetch: mockFetch([healthy, { url: "/usage/summary", error: new TypeError("fetch failed") }]),
+    });
+    expect(unreachable).toMatchObject({ status: "up", metrics: { usageApi: "fetch failed" } });
+  });
+
+  it("keeps a slow Usage API out of the latency and the status", async () => {
+    const fetch = mockFetch([healthy, { url: "/usage/summary", body: summary(), delayMs: 80 }]);
+    const result = await runCheck(thunderclap({ secrets: { orgApiKey: "k" }, slowMs: 40 }), { fetch });
+    expect(result.status).toBe("up");
+    expect(result.latencyMs).toBeLessThan(40);
+    expect(result.metrics?.usageApiMs).toBeGreaterThanOrEqual(70);
+    expect(result.usage).toHaveLength(2);
+  });
+
+  it("still reports a failing realtime server when usage is fine", async () => {
+    const result = await runCheck(thunderclap({ secrets: { orgApiKey: "k" } }), {
+      fetch: mockFetch([{ url: "realtime.thunderclap.dev/health", status: 503 }, { url: "/usage/summary", body: summary() }]),
+    });
+    expect(result.status).toBe("down");
+    expect(result.metrics).toMatchObject({ plan: "Pro" });
+  });
+
+  it("can skip usage", async () => {
 
     const fetch = mockFetch([healthy]);
     await runCheck(thunderclap({ secrets: { orgApiKey: "k" }, track: { usage: false } }), { fetch });
