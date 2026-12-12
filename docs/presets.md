@@ -215,6 +215,12 @@ the p95 is reported as `metrics.connectionsP95`, the plan as `metrics.plan`. deg
 metrics. `track: { usage: false }` skips the Usage API. Usage is rolled up every 10 minutes,
 and the API allows 60 requests a minute per key.
 
+The status and the response time are the realtime server's alone: `/health` and the client
+connection. The Usage API is the dashboard's, so it is only recorded: how long it took as
+`metrics.usageApiMs`, and when it fails, times out or rejects the key, the reason as
+`metrics.usageApi`, with the usage figures left out. A slow or unavailable Usage API never makes
+the service degraded or down.
+
 ## Databases
 
 These take a client you created, so the library never imports a database driver.
